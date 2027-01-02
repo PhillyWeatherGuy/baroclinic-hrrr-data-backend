@@ -1338,12 +1338,145 @@ def run_live_batch(param_keys, custom_run=None, custom_date=None, batch_label="b
         prune_old_bucket_runs(bucket_id=DEFAULT_HF_BUCKET)
 
 
+def run_live_hrrr_cubes(custom_run=None, custom_date=None):
+    from cube_packer import CubeCoordinator, CUBE_LEVELS, OMEGA_LEVELS
+
+    target_date, chosen_run = choose_run(custom_run, custom_date)
+    all_steps = forecast_steps_for_run(chosen_run)
+    chunk_plan = build_chunk_plan(all_steps)
+    sfc_ft = "sfc" if IS_HRRR else "2dfld"
+    prs_ft = "prs" if IS_HRRR else "prslev"
+    req_fts = [sfc_ft, prs_ft]
+
+    work_dir = os.path.join("/tmp", f"{MODEL_NAME}_cubes_{target_date}_{chosen_run}z")
+    shutil.rmtree(work_dir, ignore_errors=True)
+    os.makedirs(work_dir, exist_ok=True)
+    os.makedirs(RAW_STAGE_DIR, exist_ok=True)
+
+    field_specs = []
+    for l in CUBE_LEVELS:
+        li = int(l)
+        field_specs.append((f"tmp_{li}", prs_ft, [rf":TMP:{li} mb:"], "first"))
+        field_specs.append((f"rh_{li}", prs_ft, [rf":RH:{li} mb:"], "first"))
+        field_specs.append((f"u_{li}", prs_ft, [rf":UGRD:{li} mb:"], "first"))
+        field_specs.append((f"v_{li}", prs_ft, [rf":VGRD:{li} mb:"], "first"))
+        field_specs.append((f"hgt_{li}", prs_ft, [rf":HGT:{li} mb:"], "first"))
+    for l in OMEGA_LEVELS:
+        li = int(l)
+        field_specs.append((f"vvel_{li}", prs_ft, [rf":VVEL:{li} mb:"], "first"))
+        field_specs.append((f"dzdt_{li}", prs_ft, [rf":DZDT:{li} mb:"], "first"))
+    field_specs.extend([
+        ("sp", sfc_ft, [r":PRES:surface:"], "first"),
+        ("orog", sfc_ft, [r":HGT:surface:"], "first"),
+        ("t2m", sfc_ft, [r":TMP:2 m above ground:"], "first"),
+        ("d2m", sfc_ft, [r":DPT:2 m above ground:"], "first"),
+        ("u10", sfc_ft, [r":UGRD:10 m above ground:"], "first"),
+        ("v10", sfc_ft, [r":VGRD:10 m above ground:"], "first"),
+    ])
+
+    cube_coord = CubeCoordinator(
+        MODEL_NAME, target_date, chosen_run, (NY, NX), work_dir, grid_meta=NATIVE_GRID_META
+    )
+    processed_steps, skipped_steps = set(), set()
+    later_seen_since = {}
+    next_chunk_to_seal = 0
+    last_progress = time.monotonic()
+
+    def _seal_chunk(c_idx, target_steps):
+        stage_dir = os.path.join(work_dir, f"pub_cube_c{c_idx}")
+        os.makedirs(stage_dir, exist_ok=True)
+        try:
+            n_tiles = cube_coord.seal_block_into_staging(c_idx, target_steps, stage_dir, gzip_threads=GZIP_THREADS)
+            if n_tiles > 0:
+                label = f"{MODEL_NAME.upper()} {target_date} {chosen_run}z [cubes] c{c_idx} (F{target_steps[0]:02d}-F{target_steps[-1]:02d})"
+                upload_folder_to_bucket(stage_dir, bucket_id=DEFAULT_HF_BUCKET, label=label)
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+
+    try:
+        while len(processed_steps | skipped_steps) < len(all_steps):
+            remaining = [s for s in all_steps if s not in processed_steps and s not in skipped_steps]
+            probe_list = remaining[:6]
+            ready_now = []
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(probe_list))) as ex:
+                fmap = {ex.submit(step_idx_ready, target_date, chosen_run, s, req_fts): s for s in probe_list}
+                for fut in concurrent.futures.as_completed(fmap):
+                    s = fmap[fut]
+                    if fut.result():
+                        ready_now.append(s)
+            ready_now.sort()
+
+            now = time.monotonic()
+            if ready_now:
+                max_ready = max(ready_now)
+                for s in remaining:
+                    if s < max_ready and s not in ready_now:
+                        later_seen_since.setdefault(s, now)
+                        if now - later_seen_since[s] >= GAP_SKIP_SECONDS:
+                            skipped_steps.add(s)
+
+                for step in ready_now:
+                    fcache = download_hour_fields(target_date, chosen_run, step, field_specs)
+                    if not fcache or "tmp_500" not in fcache:
+                        continue
+
+                    fields = {}
+                    for l in CUBE_LEVELS:
+                        li = int(l)
+                        fields[("pl", "t", li)] = fcache.get(f"tmp_{li}")
+                        fields[("pl", "r", li)] = fcache.get(f"rh_{li}")
+                        fields[("pl", "u", li)] = fcache.get(f"u_{li}")
+                        fields[("pl", "v", li)] = fcache.get(f"v_{li}")
+                        fields[("pl", "gh", li)] = fcache.get(f"hgt_{li}")
+                    for l in OMEGA_LEVELS:
+                        li = int(l)
+                        if f"vvel_{li}" in fcache:
+                            fields[("pl", "w", li)] = fcache[f"vvel_{li}"]
+                        elif f"dzdt_{li}" in fcache and f"tmp_{li}" in fcache:
+                            fields[("pl", "w", li)] = diag.dzdt_to_omega_pa_s(fcache[f"dzdt_{li}"], fcache[f"tmp_{li}"], li)
+
+                    fields[("sfc", "sp", None)] = fcache.get("sp")
+                    fields[("sfc", "orog", None)] = fcache.get("orog")
+                    fields[("sfc", "t2m", None)] = fcache.get("t2m")
+                    fields[("sfc", "2d", None)] = fcache.get("d2m")
+                    fields[("sfc", "10u", None)] = fcache.get("u10")
+                    fields[("sfc", "10v", None)] = fcache.get("v10")
+
+                    cube_coord.stage_step(step, fields)
+                    fcache.clear()
+                    fields.clear()
+                    processed_steps.add(step)
+                    last_progress = time.monotonic()
+                    print(f"  🧊 [{MODEL_NAME}-cube] Staged F{step:02d} ({len(processed_steps)}/{len(all_steps)})", flush=True)
+
+                    while next_chunk_to_seal < len(chunk_plan):
+                        t_steps = chunk_plan[next_chunk_to_seal]
+                        if all((st in processed_steps or st in skipped_steps) for st in t_steps):
+                            _seal_chunk(next_chunk_to_seal, t_steps)
+                            next_chunk_to_seal += 1
+                        else:
+                            break
+            else:
+                if now - last_progress >= STALL_TIMEOUT_MINUTES * 60:
+                    for s in remaining:
+                        skipped_steps.add(s)
+                    while next_chunk_to_seal < len(chunk_plan):
+                        _seal_chunk(next_chunk_to_seal, chunk_plan[next_chunk_to_seal])
+                        next_chunk_to_seal += 1
+                    break
+                time.sleep(POLL_SECONDS)
+    finally:
+        shutil.rmtree(RAW_STAGE_DIR, ignore_errors=True)
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
 if __name__ == "__main__":
     target_params = []
     custom_run = None
     custom_date = None
     run_prune = False
     batch_label = "batch"
+    cubes_only = False
 
     args = sys.argv[1:]
     i = 0
@@ -1358,8 +1491,14 @@ if __name__ == "__main__":
             run_prune = True; i += 1
         elif args[i] == "--no-prune":
             run_prune = False; i += 1
+        elif args[i] == "--cubes-only":
+            cubes_only = True; i += 1
         else:
             target_params.append(args[i]); i += 1
+
+    if cubes_only:
+        run_live_hrrr_cubes(custom_run=custom_run, custom_date=custom_date)
+        sys.exit(0)
 
     if not target_params:
         target_params = list(load_all_configs().keys())

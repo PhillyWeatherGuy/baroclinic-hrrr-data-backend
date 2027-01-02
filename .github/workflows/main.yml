@@ -35,6 +35,9 @@ jobs:
           - name: batch-2-upper-dynamics
             prune_flag: --no-prune
             params: "pva z500_anom vo850 vo700 w250 w300 w500 w700 w850 w925 t925 t850 t700 rh925 rh850 rh700 rh500 rh300 rh200 omega850 omega700 omega500 tadv_1000 tadv_925 tadv_850 tadv_700"
+          - name: batch-3-cubes
+            prune_flag: --no-prune
+            params: "--cubes-only"
 
     name: HRRR ${{ matrix.name }}
 
